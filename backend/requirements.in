@@ -10,3 +10,4 @@ httpx==0.28.1
 packaging==26.3
 tikhub==2.2.0
 APScheduler==3.11.3
+yt-dlp[default]==2026.11.23

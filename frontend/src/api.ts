@@ -39,6 +39,7 @@ export type User = {
   key_hint: string | null;
   language: "zh" | "en";
   timezone: string;
+  notify_emails: string[];
 };
 export type Platform = "tiktok" | "twitter" | "douyin";
 export type Monitor = {

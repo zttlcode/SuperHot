@@ -22,6 +22,7 @@ import {
   Layers2,
   LoaderCircle,
   LogOut,
+  Mail,
   Menu,
   Pause,
   Play,
@@ -132,6 +133,9 @@ const copy = {
     newPassword: "新密码（至少 10 位）",
     changePassword: "修改密码",
     changedPassword: "密码已修改，其他设备已退出",
+    emailAlerts: "邮件提醒",
+    emailRecipients: "收件人邮箱（最多 5 个，每行一个）",
+    emailRecipientsHelp: "监控到新内容时，会发送提醒到这些邮箱。",
     invite: "团队邀请码",
     authTitle: "把注意力留给好内容。",
     authText: "一个安静、有序的信息空间。让值得关注的内容，按你的节奏到来。",
@@ -183,9 +187,11 @@ const copy = {
     deleteMonitor: "删除该作者的监控及已保存作品记录？本地下载的文件不受影响。",
     deleteKeyConfirm: "移除 Key 后，你的监控将无法继续请求 TikHub。确定移除？",
     downloadHint:
-      "下载时刷新媒体地址可能产生一次 TikHub 请求；文件保存到当前电脑。",
+      "TikTok 视频会下载到本机 Downloads 文件夹；图片和其他平台会刷新媒体地址，可能产生一次 TikHub 请求。",
     downloading: "正在准备下载…",
     downloadStarted: "文件已交给浏览器保存",
+    downloadComplete: "下载完成",
+    alreadyDownloaded: "已下载",
     noAsset: "暂未取得可下载素材",
     loading: "正在加载…",
     errorTitle: "操作未完成",
@@ -293,6 +299,9 @@ const copy = {
     newPassword: "New password (10+ characters)",
     changePassword: "Change password",
     changedPassword: "Password changed. Other sessions revoked.",
+    emailAlerts: "Email alerts",
+    emailRecipients: "Recipient emails (up to 5, one per line)",
+    emailRecipientsHelp: "New content alerts are sent to these addresses.",
     invite: "Team invitation code",
     authTitle: "Make room for good ideas.",
     authText:
@@ -348,9 +357,11 @@ const copy = {
       "Delete this creator and their saved post records? Files already downloaded stay on your computer.",
     deleteKeyConfirm: "Removing your Key stops your TikHub requests. Continue?",
     downloadHint:
-      "Refreshing media may consume a TikHub request. The file is saved to this computer.",
+      "TikTok videos download to this computer's Downloads folder. Images and other platforms refresh the media URL and may consume a TikHub request.",
     downloading: "Preparing download…",
     downloadStarted: "File sent to your browser",
+    downloadComplete: "Download complete",
+    alreadyDownloaded: "Already downloaded",
     noAsset: "No downloadable media yet",
     loading: "Loading…",
     errorTitle: "Action incomplete",
@@ -659,6 +670,15 @@ export default function App() {
       anchor.click();
       setTimeout(() => URL.revokeObjectURL(url), 60000);
       notify(t("downloadStarted"));
+    });
+  };
+  const downloadLocal = async (post: Post) => {
+    await perform("download", async () => {
+      const result = await api<{ ok: boolean; already: boolean }>(
+        `/posts/${post.id}/download-local`,
+        "POST",
+      );
+      notify(result.already ? t("alreadyDownloaded") : t("downloadComplete"));
     });
   };
   const markPost = async (post: Post) => {
@@ -1544,15 +1564,24 @@ export default function App() {
                       )}
                       <button
                         className="primary"
-                        disabled={busy === "download" || !asset.downloadable}
-                        onClick={() => void download(selected, asset)}
+                        disabled={
+                          busy === "download" ||
+                          (!asset.downloadable &&
+                            !(selected.platform === "tiktok" && asset.kind === "video"))
+                        }
+                        onClick={() =>
+                          selected.platform === "tiktok" && asset.kind === "video"
+                            ? void downloadLocal(selected)
+                            : void download(selected, asset)
+                        }
                       >
                         {busy === "download" ? (
                           <Spinner />
                         ) : (
                           <ArrowDownToLine size={16} />
                         )}{" "}
-                        {!asset.downloadable
+                        {!asset.downloadable &&
+                        !(selected.platform === "tiktok" && asset.kind === "video")
                           ? t("unavailableAsset")
                           : asset.kind === "image"
                             ? `${t("downloadImage")} ${index + 1}`
@@ -1927,6 +1956,10 @@ function Settings({
         name: form.get("name"),
         timezone: form.get("timezone"),
         language: form.get("language"),
+        notify_emails: String(form.get("notify_emails") || "")
+          .split(/[\s,;]+/)
+          .map((email) => email.trim())
+          .filter(Boolean),
         ...(key ? { api_key: key } : {}),
       });
       saveUser(saved);
@@ -2063,6 +2096,21 @@ function Settings({
               </select>
             </label>
           </div>
+          <hr />
+          <div className="settings-heading">
+            <Mail size={20} />
+            <h2>{t("emailAlerts")}</h2>
+          </div>
+          <label>
+            {t("emailRecipients")}
+            <textarea
+              name="notify_emails"
+              defaultValue={(user.notify_emails || []).join("\n")}
+              rows={5}
+              placeholder="one@example.com"
+            />
+            <span className="form-help">{t("emailRecipientsHelp")}</span>
+          </label>
           <div>
             <button className="primary" disabled={busy === "settings"}>
               {busy === "settings" ? <Spinner /> : <Check size={16} />}{" "}

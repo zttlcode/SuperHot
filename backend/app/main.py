@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import hmac
+import os
 import re
 import secrets
+import subprocess
+import sys
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -75,6 +79,7 @@ class SettingsBody(StrictModel):
     timezone: str | None = Field(default=None, max_length=80)
     language: str | None = None
     name: str | None = Field(default=None, min_length=1, max_length=80)
+    notify_emails: list[str] | None = None
 
 
 class PasswordBody(StrictModel):
@@ -97,7 +102,7 @@ class PatchMonitor(StrictModel):
 
 
 def public_user(user):
-    return {key: getattr(user, key) for key in ('id', 'email', 'name', 'role', 'key_hint', 'timezone', 'language')} | {'has_key': bool(user.encrypted_key)}
+    return {key: getattr(user, key) for key in ('id', 'email', 'name', 'role', 'key_hint', 'timezone', 'language', 'notify_emails')} | {'has_key': bool(user.encrypted_key)}
 
 
 def login_response(db, response, user):
@@ -195,6 +200,14 @@ def settings(body: SettingsBody, user=Depends(current_user), db=Depends(session)
         if not body.name.strip():
             raise HTTPException(400, '昵称不能为空')
         user.name = body.name.strip()
+    if body.notify_emails is not None:
+        emails = [email.strip().lower() for email in body.notify_emails if email and email.strip()]
+        if len(emails) > 5:
+            raise HTTPException(400, '收件人邮箱最多 5 个')
+        for email in emails:
+            if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email):
+                raise HTTPException(400, '收件人邮箱格式无效')
+        user.notify_emails = emails
     if body.api_key is not None:
         key = body.api_key.strip()
         if key and (len(key) < 10 or any(x.isspace() for x in key)):
@@ -301,6 +314,7 @@ def remove_monitor(identifier: str, user=Depends(current_user), db=Depends(sessi
 @app.get('/api/posts')
 def posts(page: int = 1, q: str = '', scope: str = 'all', author: str = '', platform: Literal['', 'tiktok', 'twitter', 'douyin'] = '', user=Depends(current_user), db=Depends(session)):
     conditions = [Post.owner_id == user.id]
+    conditions.append(Post.published_at >= time.time() - 2 * 86400)  # feed shows content published within the last 2 days
     if platform:
         conditions.append(Post.monitor_id.in_(select(Monitor.id).where(Monitor.platform == platform)))
     if q:
@@ -363,6 +377,31 @@ async def download_asset(identifier: str, asset_id: str, user=Depends(current_us
     db.commit()
     suffix = 'jpg' if asset['kind'] == 'image' else 'mp4'
     return await stream_media(asset['url'], f'{monitor.platform}-{row.platform_id}-{index + 1}.{suffix}', platform=monitor.platform)
+
+
+@app.post('/api/posts/{identifier}/download-local')
+async def download_local(identifier: str, user=Depends(current_user), db=Depends(session)):
+    row = owned(db, Post, identifier, user)
+    monitor = db.get(Monitor, row.monitor_id)
+    if monitor.platform != 'tiktok' or row.kind == 'images':
+        raise HTTPException(400, '本地下载目前仅支持 TikTok 视频')
+    # The URL is rebuilt server-side from stored data, never taken from the client.
+    url = post_url(row, monitor)
+    script = config.ROOT / 'scripts' / 'tiktok_download.py'
+    env = {**os.environ, 'PYTHONIOENCODING': 'utf-8'}
+
+    def run():
+        return subprocess.run([sys.executable, str(script), url], capture_output=True, timeout=180, env=env)
+
+    try:
+        result = await asyncio.to_thread(run)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, '下载超时，请稍后重试') from None
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).decode('utf-8', 'replace').strip()
+        raise HTTPException(502, detail[-500:] or '本地下载失败')
+    output = (result.stdout + result.stderr).decode('utf-8', 'replace')
+    return {'ok': True, 'already': 'has already been downloaded' in output}
 
 
 @app.get('/api/runs')

@@ -32,3 +32,9 @@ SECURE_COOKIE = os.getenv('SUPERHOT_SECURE_COOKIE', 'false').lower() == 'true'
 ALLOWED_ORIGINS = set(os.getenv('SUPERHOT_ORIGINS', 'http://127.0.0.1:8765,http://localhost:8765,http://127.0.0.1:5173,http://localhost:5173').split(','))
 COOKIE = 'superhot_session'
 SESSION_SECONDS = 7 * 86400
+
+# Email notifications use one global SMTP sender; recipients are per-user settings.
+SMTP_FROM_ADDR = os.getenv('SUPERHOT_SMTP_FROM', '')
+SMTP_PASSWORD = os.getenv('SUPERHOT_SMTP_PASSWORD', '')
+SMTP_HOST = os.getenv('SUPERHOT_SMTP_HOST', 'smtp.qq.com')
+SMTP_PORT = int(os.getenv('SUPERHOT_SMTP_PORT', '465'))

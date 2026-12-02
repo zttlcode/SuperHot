@@ -12,6 +12,7 @@ from .models import Monitor, Post, Run, User, WorkerStatus
 from .providers.base import ProviderError
 from .providers.registry import provider_for
 from .security import cipher
+from .notify import send_update_email
 
 log = logging.getLogger('superhot.worker')
 active = set()
@@ -47,6 +48,7 @@ async def process(identifier, token):
                 if not owner or not owner.encrypted_key:
                     raise ProviderError('请先在设置中填写 TikHub API Key', permanent=True)
                 key = cipher.decrypt(owner.encrypted_key.encode()).decode()
+                recipients = [email for email in (owner.notify_emails or []) if email]
                 baseline = monitor.baseline_at
                 platform, author_id = monitor.platform, monitor.author_id
                 provider_data = dict(monitor.provider_data or {})
@@ -82,12 +84,15 @@ async def process(identifier, token):
                 if not monitor or monitor.lease_token != token:
                     return
                 existing = set(db.scalars(select(Post.platform_id).where(Post.monitor_id == identifier)))
+                new_items = []
                 for item in batch:
                     if item['platform_id'] in existing:
                         continue
                     existing.add(item['platform_id'])
                     is_new = baseline is not None and (item['published_at'] == 0 or item['published_at'] > baseline)
                     new_count += int(is_new)
+                    if is_new:
+                        new_items.append(item)
                     db.add(Post(owner_id=owner_id, monitor_id=identifier, **item, is_new=is_new, read=not is_new))
                 now = time.time()
                 monitor.baseline_at = baseline or start
@@ -101,6 +106,11 @@ async def process(identifier, token):
                 monitor.lease_token, monitor.lease_until = None, 0
                 db.add(Run(owner_id=owner_id, monitor_id=identifier, status='partial' if incomplete else 'success', new_count=new_count, pages=pages, started_at=start))
                 db.commit()
+            if new_count and new_items and recipients:
+                try:
+                    await asyncio.to_thread(send_update_email, recipients, monitor, new_items)
+                except Exception:
+                    log.warning('email notification failed for monitor %s', identifier, exc_info=True)
     except Exception as error:
         message = str(error) if isinstance(error, ProviderError) else '后台检查异常，稍后会重试；请查看服务状态'
         with Session() as db:

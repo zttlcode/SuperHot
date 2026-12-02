@@ -20,6 +20,7 @@ class User(Base):
     role: Mapped[str] = mapped_column(String(20), default='member')
     encrypted_key: Mapped[str | None] = mapped_column(Text)
     key_hint: Mapped[str | None] = mapped_column(String(20))
+    notify_emails: Mapped[list] = mapped_column(JSON, default=list, server_default='[]')
     timezone: Mapped[str] = mapped_column(String(80), default='Asia/Shanghai')
     language: Mapped[str] = mapped_column(String(8), default='zh')
     created_at: Mapped[float] = mapped_column(Float, default=time.time)
