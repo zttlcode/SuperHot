@@ -135,6 +135,9 @@ async def test_compact_response_runs_through_real_sdk_worker_and_profile_fallbac
     real_sdk = base.AsyncTikHub
     requests = []
     source = copy.deepcopy(COMPACT_SAMPLE)
+    recent = time.time() - 3600
+    for post in twitter_page(source)[0]:
+        post['created_at'] = recent
     # Upstream can repeat the pinned post in its normal timeline.
     source['data']['timeline'].append(copy.deepcopy(source['data']['pinned']))
     async def upstream(request):
@@ -182,15 +185,20 @@ async def test_full_api_worker_and_real_sdk_http_contract_without_network(client
     from app.providers import base
     real_sdk = base.AsyncTikHub
     requests = []
+    source = copy.deepcopy(SAMPLE)
+    recent = time.time() - 3600
+    for post in twitter_page(source)[0]:
+        post['legacy']['created_at'] = recent
+
     async def upstream(request):
         requests.append(request)
         if request.url.path.endswith('fetch_user_profile'):
             payload = {'user': {'result': {'rest_id': '9001', 'legacy': {'screen_name': 'sample_creator', 'name': 'Creator'}}}}
         elif request.url.path.endswith('fetch_user_post_tweet'):
             assert request.url.params['rest_id'] == '9001'
-            payload = SAMPLE['data']
+            payload = source['data']
         elif request.url.path.endswith('fetch_tweet_detail'):
-            payload = {'tweetResult': {'result': twitter_page(SAMPLE)[0][1]}}
+            payload = {'tweetResult': {'result': twitter_page(source)[0][1]}}
         else:
             raise AssertionError('Unexpected endpoint ' + request.url.path)
         return httpx.Response(200, json={'code': 200, 'data': payload})
@@ -335,6 +343,7 @@ async def test_repeated_twitter_cursor_fails_without_partial_database_write(clie
 def test_download_uses_stable_media_id_and_owner_key_after_reordering(client, twitter_monitor, twitter_provider, monkeypatch):
     row, owner = twitter_monitor
     original = twitter_post(twitter_page(SAMPLE)[0][1])
+    original['published_at'] = time.time() - 3600
     with Session() as db:
         post = Post(owner_id=owner['id'], monitor_id=row['id'], **original)
         db.add(post)

@@ -22,7 +22,7 @@
 | sec_user_id 主页 | `douyin_app_v3.handler_user_profile` | `sec_user_id` |
 | 数字用户 ID 主页 | `douyin_web.fetch_user_profile_by_uid` | `uid` |
 | 周期作品列表 | `douyin_app_v3.fetch_user_post_videos` | `sec_user_id`、`max_cursor`、`count=20`、`sort_type=0`、`channel=lite` |
-| 作品链接识别与下载刷新 | `douyin_app_v3.fetch_one_video_v2` | `aweme_id` |
+| 作品链接识别与图片下载刷新 | `douyin_app_v3.fetch_one_video_v2` | `aweme_id` |
 
 作品列表固定使用 `lite` 通道，原生响应要求 `aweme_list`、可识别的 `has_more` 与有效 `max_cursor`。接口结构异常会显示错误，不作为空列表处理。官方文档提示 `normal` 通道在部分账号可能缺少近期作品，因此当前选择 `lite`，不自动重复调用另一通道增加费用。每次周期检查的实际请求数还取决于补查页数。
 
@@ -36,7 +36,7 @@
 
 图片 ID 优先由素材标识生成，缺少标识时使用去除签名、缩放后缀和 CDN 主机后的路径生成，避免详情刷新、图片顺序变化时下载到另一张图片。刷新后无法找到原素材时返回明确错误，不按新的数组下标替换素材。
 
-点击下载会使用当前用户的 Key 重新获取作品详情，再由后端向经过校验的平台媒体域名请求并流式转发；TikHub Key 不转发给媒体 CDN。文件由浏览器保存到当前电脑，服务端不长期归档。图片根据实际响应格式确定扩展名，单素材限制 256 MB。抖音播放地址可能再跳转到 CDN，下载器逐跳验证地址与文件类型。
+视频下载复用监控采集的媒体地址，直接保存到运行 SuperHot 的用户的 `Downloads` 文件夹。链接失效时提示失败，视频下载不向 TikHub 刷新详情。下载图片使用当前用户的 Key 刷新作品详情，文件由浏览器保存，并由实际响应格式确定扩展名。抖音播放地址可能再跳转到 CDN，下载器逐跳校验地址，并限制单素材大小为 256 MB。
 
 文案来自接口返回的作品描述，可以复制；不包含语音识别或图片 OCR。私密、删除、受限或缺少有效素材直链的作品不能保证下载成功，会显示可理解的失败信息。
 

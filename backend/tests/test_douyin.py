@@ -5,6 +5,7 @@ from pathlib import Path
 import httpx
 import pytest
 from fastapi import HTTPException, Response
+from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from app import media, worker
@@ -179,6 +180,9 @@ async def test_sdk_resolves_numeric_profiles_and_actual_post_author(douyin_sdk):
 @pytest.mark.asyncio
 async def test_douyin_api_worker_incremental_downloads_and_privacy(client, register, douyin_sdk, monkeypatch):
     requests, responses = douyin_sdk
+    recent = int(time.time()) - 3600
+    for post in responses['posts']['data']['aweme_list']:
+        post['create_time'] = recent
     owner = register(client)
     client.put('/api/settings', json={'api_key': 'offline-douyin-owner-key'})
     async def expand(link):
@@ -240,6 +244,70 @@ async def test_douyin_api_worker_incremental_downloads_and_privacy(client, regis
         assert other.get('/api/posts?platform=douyin').json()['items'] == []
         assert other.get(f"/api/posts/{gallery['id']}/assets/{asset_id}/download").status_code == 404
         assert other.post(f'/api/monitors/{monitor_id}/check').status_code == 404
+
+
+@pytest.fixture
+def douyin_video_record(client, register):
+    owner = register(client)  # No TikHub Key is needed to download collected video.
+    raw = copy.deepcopy(SAMPLE['posts']['data']['aweme_list'][0])
+    raw['create_time'] = time.time() - 60
+    with Session() as db:
+        monitor = Monitor(owner_id=owner['id'], platform='douyin', author_id='9001',
+                          username='example', nickname='Example', source_url='https://www.douyin.com/user/example')
+        db.add(monitor)
+        db.flush()
+        row = Post(owner_id=owner['id'], monitor_id=monitor.id, **douyin_post(raw))
+        db.add(row)
+        db.commit()
+        return row
+
+
+def test_douyin_video_downloads_from_cache_without_key(client, register, douyin_video_record, tmp_path, monkeypatch):
+    row = douyin_video_record
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    requested = []
+    video = b'\x00\x00\x00\x14ftypisomtest video'
+
+    async def stream(url, filename, platform):
+        requested.append((url, platform))
+        async def chunks():
+            yield video
+        return StreamingResponse(chunks(), media_type='video/mp4')
+
+    monkeypatch.setattr(media, 'stream_media', stream)
+    path = f'/api/posts/{row.id}/download-local'
+    assert client.post(path).json() == {'ok': True, 'already': False}
+    directory = tmp_path / 'Downloads'
+    assert list(directory.iterdir()) == [directory / f'douyin_{row.platform_id}.mp4']
+    assert (directory / f'douyin_{row.platform_id}.mp4').read_bytes() == video
+    assert client.post(path).json() == {'ok': True, 'already': True}
+    assert requested == [(row.assets[0]['url'], 'douyin')]
+    assert client.get(f'/api/posts/{row.id}/assets/video/download').content == video
+    assert requested == [(row.assets[0]['url'], 'douyin')] * 2
+    with TestClient(app) as other:
+        register(other, 'other-download@example.test')
+        assert other.post(path).status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['expired', 'interrupted', 'invalid'])
+async def test_douyin_local_download_cleans_failed_files(failure, tmp_path, monkeypatch):
+    async def stream(url, filename, platform):
+        if failure == 'expired':
+            raise HTTPException(502, '媒体暂时无法下载，可能已过期或受到平台限制')
+        async def chunks():
+            if failure == 'invalid':
+                yield b'not a video'
+                return
+            yield b'\x00\x00\x00\x14ftypisom'
+            raise httpx.ReadError('Connection interrupted')
+        return StreamingResponse(chunks(), media_type='video/mp4')
+
+    monkeypatch.setattr(media, 'stream_media', stream)
+    with pytest.raises(HTTPException) as error:
+        await media.save_douyin_video('https://api-play.amemv.com/play', '123', tmp_path)
+    assert error.value.status_code == 502
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.asyncio

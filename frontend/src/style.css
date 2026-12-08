@@ -1414,9 +1414,14 @@ td {
   background: #e7ebdf;
 }
 .post-cover > img {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+.post-cover > img[data-loading] {
+  opacity: 0;
 }
 .cover-placeholder {
   height: 100%;

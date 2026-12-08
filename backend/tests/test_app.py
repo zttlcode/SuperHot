@@ -64,6 +64,30 @@ def test_cross_user_resources_and_admin_are_isolated(client, monitor, register):
         assert other.get('/api/admin/users').status_code == 403
 
 
+def test_post_ranges_filter_by_publish_time_and_combine_with_unread(client, monitor):
+    row, owner = monitor
+    now = time.time()
+    with Session() as db:
+        for age_hours in (12, 36, 120, 192):
+            post = item(str(age_hours), now - age_hours * 3600)
+            db.add(Post(owner_id=owner['id'], monitor_id=row['id'], **post, read=age_hours == 12))
+        db.commit()
+
+    expected_ids = {'1': ['12'], '3': ['12', '36'], '7': ['12', '36', '120']}
+    for days, ids in expected_ids.items():
+        response = client.get('/api/posts', params={'days': days})
+        assert response.status_code == 200
+        assert response.json()['total'] == len(ids)
+        assert [post['platform_id'] for post in response.json()['items']] == ids
+
+    assert client.get('/api/posts').json()['total'] == 2
+    unread = client.get('/api/posts', params={
+        'days': '7', 'scope': 'unread', 'platform': 'tiktok', 'author': row['id'], 'q': 'caption',
+    }).json()
+    assert [post['platform_id'] for post in unread['items']] == ['36', '120']
+    assert client.get('/api/posts?days=2').status_code == 422
+
+
 def row_owner(db, identifier):
     return db.get(Monitor, identifier).owner_id
 

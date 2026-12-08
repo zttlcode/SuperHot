@@ -1,6 +1,10 @@
 import asyncio
 import ipaddress
+import os
 import socket
+from contextlib import aclosing
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import urlparse
 import httpx
 from fastapi import HTTPException
@@ -54,11 +58,11 @@ async def stream_media(url, filename, platform='tiktok'):
             raise HTTPException(502, '平台返回的内容不是图片或视频')
         if int(upstream.headers.get('content-length', '0')) > 256 * 1024 * 1024:
             raise HTTPException(413, '本地首版暂支持 256 MB 以内的单个素材')
-    except Exception as error:
+    except (Exception, asyncio.CancelledError) as error:
         if upstream:
             await upstream.aclose()
         await client.aclose()
-        if isinstance(error, HTTPException):
+        if isinstance(error, (HTTPException, asyncio.CancelledError)):
             raise
         raise HTTPException(502, '连接媒体服务器失败，请稍后再试') from None
 
@@ -77,3 +81,51 @@ async def stream_media(url, filename, platform='tiktok'):
     if content_type in extensions:
         filename = filename.rsplit('.', 1)[0] + '.' + extensions[content_type]
     return StreamingResponse(chunks(), media_type=content_type, headers={'Content-Disposition': f'attachment; filename="{filename}"', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
+
+
+async def save_douyin_video(url: str | None, identifier: str, directory: Path) -> bool:
+    """Save a collected video. Return True when a file already exists."""
+    if not identifier.isascii() or not identifier.isdecimal():
+        raise HTTPException(422, '抖音作品 ID 无效')
+    mp4 = directory / f'douyin_{identifier}.mp4'
+    webm = mp4.with_suffix('.webm')
+    if mp4.is_file() or webm.is_file():
+        return True
+    if not url:
+        raise HTTPException(422, '这条作品没有已采集的视频地址，请打开原作品查看')
+
+    temporary = None
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=directory, prefix=f'.{mp4.stem}-', suffix='.part', delete=False) as output:
+            temporary = Path(output.name)
+            response = await stream_media(url, mp4.name, platform='douyin')
+            async with aclosing(response.body_iterator) as chunks:
+                first = await anext(chunks, b'')
+                if response.media_type in ('video/mp4', 'application/octet-stream') and first[4:8] == b'ftyp':
+                    destination = mp4
+                elif response.media_type == 'video/webm' and first.startswith(b'\x1aE\xdf\xa3'):
+                    destination = webm
+                else:
+                    raise HTTPException(502, '抖音返回的内容不是可保存的 MP4 或 WebM 视频')
+                output.write(first)
+                async for chunk in chunks:
+                    output.write(chunk)
+        try:
+            # Publish the completed file without overwriting an existing download.
+            if os.name == 'nt':
+                temporary.rename(destination)
+            else:
+                destination.hardlink_to(temporary)
+        except FileExistsError:
+            if destination.is_file():
+                return True
+            raise
+        return False
+    except (httpx.HTTPError, RuntimeError):
+        raise HTTPException(502, '抖音视频下载中断，请稍后重试') from None
+    except OSError:
+        raise HTTPException(500, '无法写入本机下载文件夹') from None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)

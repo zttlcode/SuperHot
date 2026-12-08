@@ -106,6 +106,10 @@ const copy = {
     addTitle: "添加一个值得关注的作者",
     feedTitle: "新内容，集中在这里。",
     feedText: "查看作品、复制文案，把图片和视频保存到当前电脑。",
+    timeRange: "时间范围",
+    lastDay: "最近 1 天",
+    lastThreeDays: "最近 3 天",
+    lastSevenDays: "最近 7 天",
     all: "全部作品",
     unread: "未读更新",
     readAll: "全部标为已读",
@@ -187,7 +191,7 @@ const copy = {
     deleteMonitor: "删除该作者的监控及已保存作品记录？本地下载的文件不受影响。",
     deleteKeyConfirm: "移除 Key 后，你的监控将无法继续请求 TikHub。确定移除？",
     downloadHint:
-      "TikTok 视频会下载到本机 Downloads 文件夹；图片和其他平台会刷新媒体地址，可能产生一次 TikHub 请求。",
+      "TikTok 和抖音视频直接保存到本机「下载」文件夹。其他素材由浏览器保存，刷新地址可能使用 TikHub 额度。",
     downloading: "正在准备下载…",
     downloadStarted: "文件已交给浏览器保存",
     downloadComplete: "下载完成",
@@ -271,6 +275,10 @@ const copy = {
     feedTitle: "Fresh ideas. In one place.",
     feedText:
       "Explore posts, copy captions, and download images or videos to this computer.",
+    timeRange: "Time range",
+    lastDay: "Last 1 day",
+    lastThreeDays: "Last 3 days",
+    lastSevenDays: "Last 7 days",
     all: "All posts",
     unread: "Unread",
     readAll: "Mark all as read",
@@ -357,7 +365,7 @@ const copy = {
       "Delete this creator and their saved post records? Files already downloaded stay on your computer.",
     deleteKeyConfirm: "Removing your Key stops your TikHub requests. Continue?",
     downloadHint:
-      "TikTok videos download to this computer's Downloads folder. Images and other platforms refresh the media URL and may consume a TikHub request.",
+      "TikTok and Douyin videos are saved directly to the Downloads folder. Other media downloads use the browser and may use your TikHub allowance.",
     downloading: "Preparing download…",
     downloadStarted: "File sent to your browser",
     downloadComplete: "Download complete",
@@ -416,6 +424,42 @@ function Avatar({ name, url }: { name: string; url?: string }) {
     </span>
   );
 }
+function PreviewImage({
+  src,
+  className,
+  alt = "",
+  fallback = null,
+}: {
+  src: string;
+  className?: string;
+  alt?: string;
+  fallback?: ReactNode;
+}) {
+  const [failedSrc, setFailedSrc] = useState("");
+  const [loadedSrc, setLoadedSrc] = useState("");
+  if (!src || failedSrc === src) return fallback;
+  return (
+    <>
+      {loadedSrc !== src && fallback}
+      <img
+        src={src}
+        className={className}
+        alt={alt}
+        loading="lazy"
+        decoding="async"
+        data-loading={loadedSrc !== src ? "" : undefined}
+        onLoad={() => setLoadedSrc(src)}
+        onError={() => setFailedSrc(src)}
+      />
+    </>
+  );
+}
+
+function postPreviewUrl(postId: string, assetId?: string) {
+  const path = `/api/posts/${encodeURIComponent(postId)}/preview`;
+  return assetId === undefined ? path : `${path}?asset=${encodeURIComponent(assetId)}`;
+}
+
 function Dialog({
   title,
   children,
@@ -506,6 +550,8 @@ export default function App() {
     [runs, setRuns] = useState<Run[]>([]),
     [posts, setPosts] = useState<Post[]>([]),
     [total, setTotal] = useState(0),
+    [days, setDays] = useState("3"),
+    [feedRevision, setFeedRevision] = useState(0),
     [page, setPage] = useState(1),
     [query, setQuery] = useState(""),
     [scope, setScope] = useState("all"),
@@ -597,27 +643,37 @@ export default function App() {
     const interval = setInterval(() => void refresh(), 15000);
     return () => clearInterval(interval);
   }, [refresh, user]);
-  const refreshPosts = useCallback(async () => {
-    if (!user) return;
-    try {
-      const result = await api<{ items: Post[]; total: number }>(
-        `/posts?page=${page}&scope=${scope}&q=${encodeURIComponent(query)}&author=${encodeURIComponent(authorFilter)}&platform=${platformFilter}`,
-      );
-      setPosts(result.items);
-      setTotal(result.total);
-    } catch (error) {
-      setLoadError((error as Error).message);
-    }
-  }, [user, page, scope, query, authorFilter, platformFilter]);
   useEffect(() => {
-    if (view !== "updates") return;
+    if (!user || view !== "updates") return;
+    let active = true;
+    const params = new URLSearchParams({
+      page: String(page),
+      scope,
+      q: query,
+      author: authorFilter,
+      platform: platformFilter,
+      days,
+    });
+    const refreshPosts = async () => {
+      try {
+        const result = await api<{ items: Post[]; total: number }>(
+          `/posts?${params}`,
+        );
+        if (!active) return;
+        setPosts(result.items);
+        setTotal(result.total);
+      } catch (error) {
+        if (active) setLoadError((error as Error).message);
+      }
+    };
     const timer = setTimeout(() => void refreshPosts(), 250),
       interval = setInterval(() => void refreshPosts(), 15000);
     return () => {
+      active = false;
       clearTimeout(timer);
       clearInterval(interval);
     };
-  }, [view, refreshPosts]);
+  }, [user, view, page, scope, query, authorFilter, platformFilter, days, feedRevision]);
   const date = (value: number | null | undefined) =>
     value
       ? new Intl.DateTimeFormat(locale === "zh" ? "zh-CN" : "en-GB", {
@@ -686,7 +742,7 @@ export default function App() {
     if (!post.read) {
       await perform("read", async () => {
         await api(`/posts/${post.id}/read`, "POST");
-        await refreshPosts();
+        setFeedRevision((revision) => revision + 1);
         await refresh();
       });
     }
@@ -1247,7 +1303,7 @@ export default function App() {
                     onClick={() =>
                       void perform("readAll", async () => {
                         await api("/posts/read-all", "POST");
-                        await refreshPosts();
+                        setFeedRevision((revision) => revision + 1);
                         await refresh();
                       })
                     }
@@ -1273,6 +1329,18 @@ export default function App() {
                   ))}
                 </div>
                 <div className="feed-filters">
+                  <select
+                    aria-label={t("timeRange")}
+                    value={days}
+                    onChange={(event) => {
+                      setDays(event.target.value);
+                      setPage(1);
+                    }}
+                  >
+                    <option value="1">{t("lastDay")}</option>
+                    <option value="3">{t("lastThreeDays")}</option>
+                    <option value="7">{t("lastSevenDays")}</option>
+                  </select>
                   {platformSelect}
                   <label className="search">
                     <Search size={16} />
@@ -1325,25 +1393,20 @@ export default function App() {
                             (post.kind === "text" ? " text-post-cover" : "")
                           }
                         >
-                          {post.cover ? (
-                            <img
-                              src={post.cover}
-                              alt=""
-                              loading="lazy"
-                              referrerPolicy="no-referrer"
-                              onError={(e) => {
-                                e.currentTarget.style.display = "none";
-                              }}
-                            />
-                          ) : (
-                            <div className="cover-placeholder">
-                              {post.kind === "text" ? (
-                                <p className="text-post-preview">{post.text}</p>
-                              ) : (
-                                <span className="brand-mark">S</span>
-                              )}
-                            </div>
-                          )}
+                          <PreviewImage
+                            src={post.cover ? postPreviewUrl(post.id) : ""}
+                            fallback={
+                              <div className="cover-placeholder">
+                                {post.kind === "text" ? (
+                                  <p className="text-post-preview">{post.text}</p>
+                                ) : (
+                                  <span className="brand-mark" aria-hidden="true">
+                                    S
+                                  </span>
+                                )}
+                              </div>
+                            }
+                          />
                           <span className="post-type">
                             {post.kind === "text" ? (
                               <FileText size={14} />
@@ -1509,11 +1572,9 @@ export default function App() {
                 )}
               </div>
               {selected.cover && (
-                <img
+                <PreviewImage
                   className="detail-cover"
-                  src={selected.cover}
-                  referrerPolicy="no-referrer"
-                  alt=""
+                  src={postPreviewUrl(selected.id)}
                 />
               )}
               <p className="caption">{selected.text || "—"}</p>
@@ -1551,44 +1612,46 @@ export default function App() {
               </p>
               <div className="asset-grid">
                 {selected.assets?.length ? (
-                  selected.assets.map((asset, index) => (
-                    <div className="asset-item" key={asset.id}>
-                      {asset.preview && (
-                        <img
-                          className="asset-preview"
-                          src={asset.preview}
-                          alt={`${asset.kind} ${index + 1}`}
-                          referrerPolicy="no-referrer"
-                          loading="lazy"
-                        />
-                      )}
-                      <button
-                        className="primary"
-                        disabled={
-                          busy === "download" ||
-                          (!asset.downloadable &&
-                            !(selected.platform === "tiktok" && asset.kind === "video"))
-                        }
-                        onClick={() =>
-                          selected.platform === "tiktok" && asset.kind === "video"
-                            ? void downloadLocal(selected)
-                            : void download(selected, asset)
-                        }
-                      >
-                        {busy === "download" ? (
-                          <Spinner />
-                        ) : (
-                          <ArrowDownToLine size={16} />
-                        )}{" "}
-                        {!asset.downloadable &&
-                        !(selected.platform === "tiktok" && asset.kind === "video")
-                          ? t("unavailableAsset")
-                          : asset.kind === "image"
-                            ? `${t("downloadImage")} ${index + 1}`
-                            : `${asset.kind === "animated_gif" ? t("downloadGif") : t("download")} ${index + 1}`}
-                      </button>
-                    </div>
-                  ))
+                  selected.assets.map((asset, index) => {
+                    const localVideo =
+                      asset.kind === "video" &&
+                      (selected.platform === "tiktok" ||
+                        selected.platform === "douyin");
+                    const canDownload =
+                      asset.downloadable ||
+                      (localVideo && selected.platform === "tiktok");
+                    return (
+                      <div className="asset-item" key={asset.id}>
+                        {asset.preview && (
+                          <PreviewImage
+                            className="asset-preview"
+                            src={postPreviewUrl(selected.id, asset.id)}
+                            alt={`${asset.kind} ${index + 1}`}
+                          />
+                        )}
+                        <button
+                          className="primary"
+                          disabled={busy === "download" || !canDownload}
+                          onClick={() =>
+                            localVideo
+                              ? void downloadLocal(selected)
+                              : void download(selected, asset)
+                          }
+                        >
+                          {busy === "download" ? (
+                            <Spinner />
+                          ) : (
+                            <ArrowDownToLine size={16} />
+                          )}{" "}
+                          {!canDownload
+                            ? t("unavailableAsset")
+                            : asset.kind === "image"
+                              ? `${t("downloadImage")} ${index + 1}`
+                              : `${asset.kind === "animated_gif" ? t("downloadGif") : t("download")} ${index + 1}`}
+                        </button>
+                      </div>
+                    );
+                  })
                 ) : selected.kind !== "text" ? (
                   <p className="meta">{t("noAsset")}</p>
                 ) : null}

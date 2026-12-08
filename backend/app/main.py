@@ -11,6 +11,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from importlib.metadata import version
+from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Literal
 from urllib.parse import quote
@@ -23,6 +24,7 @@ from sqlalchemy.exc import IntegrityError
 from . import config
 from .db import Session, session
 from .models import LoginSession, Monitor, Post, Resolution, Run, UpdateJob, User, WorkerStatus
+from .previews import PreviewCache
 from .providers.base import ProviderError
 from .providers.links import detect_link
 from .providers.registry import PROVIDERS, provider_for
@@ -34,8 +36,9 @@ register_lock = threading.Lock()
 
 
 @asynccontextmanager
-async def lifespan(_):
+async def lifespan(app):
     # Schema migrations are performed by the launcher, not by every web process.
+    app.state.previews = PreviewCache()
     yield
 
 
@@ -312,9 +315,18 @@ def remove_monitor(identifier: str, user=Depends(current_user), db=Depends(sessi
 
 
 @app.get('/api/posts')
-def posts(page: int = 1, q: str = '', scope: str = 'all', author: str = '', platform: Literal['', 'tiktok', 'twitter', 'douyin'] = '', user=Depends(current_user), db=Depends(session)):
-    conditions = [Post.owner_id == user.id]
-    conditions.append(Post.published_at >= time.time() - 2 * 86400)  # feed shows content published within the last 2 days
+def posts(
+    page: int = 1,
+    q: str = '',
+    scope: str = 'all',
+    author: str = '',
+    platform: Literal['', 'tiktok', 'twitter', 'douyin'] = '',
+    days: Literal['1', '3', '7'] = '3',
+    user=Depends(current_user),
+    db=Depends(session),
+):
+    cutoff = time.time() - int(days) * 86400
+    conditions = [Post.owner_id == user.id, Post.published_at >= cutoff]
     if platform:
         conditions.append(Post.monitor_id.in_(select(Monitor.id).where(Monitor.platform == platform)))
     if q:
@@ -330,6 +342,22 @@ def posts(page: int = 1, q: str = '', scope: str = 'all', author: str = '', plat
         monitor = db.get(Monitor, row.monitor_id)
         result.append({key: getattr(row, key) for key in ('id', 'platform_id', 'text', 'kind', 'post_type', 'references', 'cover', 'published_at', 'found_at', 'is_new', 'read', 'monitor_id')} | {'platform': monitor.platform, 'share_url': post_url(row, monitor), 'assets': asset_summaries(row.assets), 'asset_count': len(row.assets), 'author': monitor.nickname, 'username': monitor.username})
     return {'items': result, 'total': total, 'page': max(1, page)}
+
+
+@app.get('/api/posts/{identifier}/preview')
+async def post_preview(identifier: str, request: Request, asset: str | None = None,
+                       user=Depends(current_user), db=Depends(session)):
+    row = owned(db, Post, identifier, user)
+    if asset is None:
+        url = row.cover
+    else:
+        previews = normalize_assets(row.assets)
+        url = next((item['preview'] for item in previews if item['id'] == asset), '')
+    if not url:
+        raise HTTPException(404, '预览图不存在')
+    monitor = db.get(Monitor, row.monitor_id)
+    content, content_type = await request.app.state.previews.get(monitor.platform, url)
+    return Response(content, media_type=content_type)
 
 
 @app.post('/api/posts/read-all')
@@ -361,9 +389,14 @@ async def download_asset(identifier: str, asset_id: str, user=Depends(current_us
     from .media import stream_media
     row = owned(db, Post, identifier, user)
     # Reject unknown asset IDs before spending the owner's TikHub quota.
-    if not any(asset['id'] == asset_id for asset in normalize_assets(row.assets)):
+    cached = next((asset for asset in normalize_assets(row.assets) if asset['id'] == asset_id), None)
+    if cached is None:
         raise HTTPException(404, '素材不存在')
     monitor = db.get(Monitor, row.monitor_id)
+    if monitor.platform == 'douyin' and cached['kind'] == 'video':
+        if not cached.get('url'):
+            raise HTTPException(422, '这条作品没有已采集的视频地址，请打开原作品查看')
+        return await stream_media(cached['url'], f'douyin-{row.platform_id}-{cached["order"] + 1}.mp4', platform='douyin')
     async with provider_for(monitor.platform, key_for(user)) as provider:
         fresh = await provider.detail(row.platform_id)
     assets = normalize_assets(fresh['assets'])
@@ -383,8 +416,13 @@ async def download_asset(identifier: str, asset_id: str, user=Depends(current_us
 async def download_local(identifier: str, user=Depends(current_user), db=Depends(session)):
     row = owned(db, Post, identifier, user)
     monitor = db.get(Monitor, row.monitor_id)
+    if monitor.platform == 'douyin' and row.kind == 'video':
+        from .media import save_douyin_video
+        video = next((asset for asset in row.assets if asset.get('kind') == 'video'), {})
+        already = await save_douyin_video(video.get('url'), row.platform_id, Path.home() / 'Downloads')
+        return {'ok': True, 'already': already}
     if monitor.platform != 'tiktok' or row.kind == 'images':
-        raise HTTPException(400, '本地下载目前仅支持 TikTok 视频')
+        raise HTTPException(400, '本地下载目前仅支持 TikTok 和抖音视频')
     # The URL is rebuilt server-side from stored data, never taken from the client.
     url = post_url(row, monitor)
     script = config.ROOT / 'scripts' / 'tiktok_download.py'
