@@ -1613,13 +1613,11 @@ export default function App() {
               <div className="asset-grid">
                 {selected.assets?.length ? (
                   selected.assets.map((asset, index) => {
-                    const localVideo =
-                      asset.kind === "video" &&
-                      (selected.platform === "tiktok" ||
-                        selected.platform === "douyin");
+                    const serverVideo =
+                      asset.kind === "video" && selected.platform === "douyin";
                     const canDownload =
                       asset.downloadable ||
-                      (localVideo && selected.platform === "tiktok");
+                      (asset.kind === "video" && selected.platform === "tiktok");
                     return (
                       <div className="asset-item" key={asset.id}>
                         {asset.preview && (
@@ -1633,7 +1631,7 @@ export default function App() {
                           className="primary"
                           disabled={busy === "download" || !canDownload}
                           onClick={() =>
-                            localVideo
+                            serverVideo
                               ? void downloadLocal(selected)
                               : void download(selected, asset)
                           }

@@ -234,6 +234,25 @@ fs.mkdirSync(output, { recursive: true });
       path: path.join(output, "watchlist.png"),
       fullPage: true,
     });
+    posts.push({
+      ...posts[0],
+      id: "tiktok-video",
+      platform_id: "12345679",
+      text: "TikTok 浏览器下载测试",
+      kind: "video",
+      read: true,
+      assets: [{ id: "video", kind: "video", order: 0, downloadable: false }],
+    });
+    const tiktokVideoBytes = Buffer.from("qa-tiktok-video");
+    await page.route("**/api/posts/tiktok-video/assets/video/download", (route) =>
+      route.fulfill({
+        headers: {
+          "Content-Type": "video/mp4",
+          "Content-Disposition": 'attachment; filename="tiktok-12345679.mp4"',
+        },
+        body: tiktokVideoBytes,
+      }),
+    );
     await page.getByRole("button", { name: "更新内容", exact: true }).click();
     await page.getByText("一条用于端到端验证的示例文案。").click();
     await page.getByRole("dialog", { name: "作品详情" }).waitFor();
@@ -242,6 +261,15 @@ fs.mkdirSync(output, { recursive: true });
     assert.equal((await download).suggestedFilename(), "qa-image.png");
     await page.keyboard.press("Escape");
     await page.getByRole("dialog").waitFor({ state: "hidden" });
+    await page.getByText("TikTok 浏览器下载测试", { exact: true }).click();
+    const tiktokDownload = page.waitForEvent("download");
+    await page.getByRole("button", { name: "下载视频 1", exact: true }).click();
+    const tiktokFile = await tiktokDownload;
+    assert.equal(tiktokFile.suggestedFilename(), "tiktok-12345679.mp4");
+    assert.deepEqual(fs.readFileSync(await tiktokFile.path()), tiktokVideoBytes);
+    await page.keyboard.press("Escape");
+    await page.getByRole("dialog").waitFor({ state: "hidden" });
+    posts.pop();
     await page.getByRole("button", { name: "监控对象", exact: true }).click();
     await page.getByRole("button", { name: "添加监控", exact: true }).click();
     await page
@@ -511,6 +539,12 @@ fs.mkdirSync(output, { recursive: true });
       ],
     });
     const douyinAssets = [];
+    let douyinVideoRequests = 0;
+    await page.route("**/api/posts/douyin-video/download-local", (route) => {
+      assert.equal(route.request().method(), "POST");
+      douyinVideoRequests += 1;
+      return route.fulfill({ json: { ok: true, already: false } });
+    });
     await page.route("**/api/posts/douyin-*/assets/*/download", (route) => {
       const assetId = new URL(route.request().url()).pathname.split("/").at(-2);
       douyinAssets.push(assetId);
@@ -530,9 +564,9 @@ fs.mkdirSync(output, { recursive: true });
       await page.getByRole("link", { name: "查看原作品" }).getAttribute("href"),
       "https://www.douyin.com/video/1900000000000000300",
     );
-    const videoDownload = page.waitForEvent("download");
     await page.getByRole("button", { name: "下载视频 1", exact: true }).click();
-    assert.equal((await videoDownload).suggestedFilename(), "video.mp4");
+    await page.getByText("下载完成", { exact: true }).waitFor();
+    assert.equal(douyinVideoRequests, 1);
     await page.keyboard.press("Escape");
     await page.getByRole("dialog").waitFor({ state: "hidden" });
     await page.getByText("抖音图文下载验证。", { exact: true }).click();
@@ -552,7 +586,6 @@ fs.mkdirSync(output, { recursive: true });
       );
     }
     assert.deepEqual(douyinAssets, [
-      "video",
       "douyin-photo-1",
       "douyin-photo-2",
     ]);

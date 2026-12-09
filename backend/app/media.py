@@ -2,13 +2,17 @@ import asyncio
 import ipaddress
 import os
 import socket
+import subprocess
+import sys
 from contextlib import aclosing
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import urlparse
 import httpx
 from fastapi import HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
+from starlette.background import BackgroundTask
+from .config import ROOT
 
 SUFFIXES = ('tiktokcdn.com', 'tiktokcdn-us.com', 'tiktokcdn-eu.com', 'tiktok.com', 'byteoversea.com', 'ibytedtos.com', 'byteimg.com', 'muscdn.com', 'musical.ly', 'bytegecko.com', 'tiktokv.com')
 TWITTER_HOSTS = ('pbs.twimg.com', 'video.twimg.com')
@@ -37,7 +41,10 @@ async def validate_media_url(url, platform='tiktok'):
 
 
 async def stream_media(url, filename, platform='tiktok'):
-    client = httpx.AsyncClient(timeout=httpx.Timeout(30, read=60), follow_redirects=False, trust_env=False)
+    proxy = (os.getenv('SUPERHOT_TIKTOK_MEDIA_PROXY') or None) if platform == 'tiktok' else None
+    client = httpx.AsyncClient(
+        timeout=httpx.Timeout(30, read=60), follow_redirects=False, trust_env=False, proxy=proxy,
+    )
     upstream = None
     try:
         for _ in range(5):
@@ -81,6 +88,38 @@ async def stream_media(url, filename, platform='tiktok'):
     if content_type in extensions:
         filename = filename.rsplit('.', 1)[0] + '.' + extensions[content_type]
     return StreamingResponse(chunks(), media_type=content_type, headers={'Content-Disposition': f'attachment; filename="{filename}"', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
+
+
+async def save_tiktok_video(url: str, directory: Path | None = None) -> bool:
+    command = [sys.executable, str(ROOT / 'scripts' / 'tiktok_download.py'), url]
+    if directory is not None:
+        command.extend(['--output-dir', str(directory)])
+    env = {**os.environ, 'PYTHONIOENCODING': 'utf-8'}
+    try:
+        result = await asyncio.to_thread(subprocess.run, command, capture_output=True, timeout=180, env=env)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, '下载超时，请稍后重试') from None
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).decode('utf-8', 'replace').strip()
+        raise HTTPException(502, detail[-500:] or '视频下载失败')
+    output = (result.stdout + result.stderr).decode('utf-8', 'replace')
+    return 'has already been downloaded' in output
+
+
+async def stream_tiktok_video(url: str, identifier: str) -> FileResponse:
+    staging = TemporaryDirectory(prefix='superhot-tiktok-')
+    directory = Path(staging.name)
+    try:
+        await save_tiktok_video(url, directory)
+        video = next((path for path in directory.iterdir()
+                      if path.is_file() and path.suffix.lower() in ('.mp4', '.webm', '.mov', '.m4v', '.mkv')), None)
+        if video is None or not video.stat().st_size:
+            raise HTTPException(502, '未取得可下载的视频文件')
+        return FileResponse(video, filename=f'tiktok-{identifier}{video.suffix.lower()}',
+                            background=BackgroundTask(staging.cleanup))
+    except BaseException:
+        staging.cleanup()
+        raise
 
 
 async def save_douyin_video(url: str | None, identifier: str, directory: Path) -> bool:

@@ -1,5 +1,7 @@
 import asyncio
 import time
+from pathlib import Path
+from subprocess import CompletedProcess
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -185,11 +187,50 @@ async def test_paginated_backfill_is_capped_without_losing_continuation(client, 
         assert len(list(db.scalars(select(Post)))) == 5
 
 
+@pytest.mark.parametrize('returncode', [0, 1])
+def test_tiktok_video_browser_download_uses_temporary_file(client, monitor, monkeypatch, returncode):
+    from app import media
+
+    row, owner = monitor
+    with Session() as db:
+        post = Post(owner_id=owner['id'], monitor_id=row['id'], **item('123', time.time()))
+        db.add(post)
+        db.commit()
+        identifier = post.id
+    assert client.put('/api/settings', json={'api_key': ''}).status_code == 200
+
+    staging = []
+    def run(command, **kwargs):
+        assert command[2] == 'https://www.tiktok.com/@creator/video/123'
+        assert command[3] == '--output-dir'
+        directory = Path(command[4])
+        staging.append(directory)
+        (directory / 'source.mp4').write_bytes(b'video-bytes')
+        return CompletedProcess(command, returncode, b'', b'download failed' if returncode else b'')
+
+    monkeypatch.setattr(media.subprocess, 'run', run)
+    response = client.get(f'/api/posts/{identifier}/assets/video/download')
+    if returncode:
+        assert response.status_code == 502
+    else:
+        assert response.status_code == 200
+        assert response.headers['content-disposition'] == 'attachment; filename="tiktok-123.mp4"'
+        assert response.content == b'video-bytes'
+    assert len(staging) == 1
+    assert not staging[0].exists()
+
+
 @pytest.mark.asyncio
-async def test_download_rejects_private_or_untrusted_sources(client, monitor, provider):
+async def test_download_rejects_private_or_untrusted_sources(client, monitor, provider, monkeypatch):
+    async def detail(self, identifier):
+        return {'assets': [{'url': 'http://127.0.0.1/private', 'kind': 'image'}], 'cover': ''}
+
+    monkeypatch.setattr(provider, 'detail', detail)
     row, _ = monitor
     with Session() as db:
-        post = Post(owner_id=row_owner(db, row['id']), monitor_id=row['id'], **item('123', time.time()))
+        image = item('123', time.time())
+        image.update(kind='images', assets=[{'kind': 'image', 'url': 'https://v.tiktokcdn.com/photo.jpg'}])
+        post = Post(owner_id=row_owner(db, row['id']), monitor_id=row['id'], **image)
         db.add(post)
         db.commit()
         identifier = post.id

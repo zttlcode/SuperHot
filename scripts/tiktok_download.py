@@ -1,6 +1,7 @@
 """Download a single public TikTok video to a local folder."""
 
 import argparse
+import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -51,6 +52,9 @@ def main() -> int:
             "noplaylist": True,
             "playlist_items": "1",
         }
+        proxy = os.getenv("SUPERHOT_TIKTOK_MEDIA_PROXY")
+        if proxy:
+            options["proxy"] = proxy
         with YoutubeDL(options) as downloader:
             if downloader.download([args.url]):
                 return 1

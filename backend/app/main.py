@@ -1,12 +1,8 @@
 from __future__ import annotations
 
-import asyncio
 import hmac
-import os
 import re
 import secrets
-import subprocess
-import sys
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -386,13 +382,15 @@ async def download(identifier: str, index: int, user=Depends(current_user), db=D
 
 @app.get('/api/posts/{identifier}/assets/{asset_id}/download')
 async def download_asset(identifier: str, asset_id: str, user=Depends(current_user), db=Depends(session)):
-    from .media import stream_media
+    from .media import stream_media, stream_tiktok_video
     row = owned(db, Post, identifier, user)
     # Reject unknown asset IDs before spending the owner's TikHub quota.
     cached = next((asset for asset in normalize_assets(row.assets) if asset['id'] == asset_id), None)
     if cached is None:
         raise HTTPException(404, '素材不存在')
     monitor = db.get(Monitor, row.monitor_id)
+    if monitor.platform == 'tiktok' and cached['kind'] == 'video':
+        return await stream_tiktok_video(post_url(row, monitor), row.platform_id)
     if monitor.platform == 'douyin' and cached['kind'] == 'video':
         if not cached.get('url'):
             raise HTTPException(422, '这条作品没有已采集的视频地址，请打开原作品查看')
@@ -414,32 +412,17 @@ async def download_asset(identifier: str, asset_id: str, user=Depends(current_us
 
 @app.post('/api/posts/{identifier}/download-local')
 async def download_local(identifier: str, user=Depends(current_user), db=Depends(session)):
+    from .media import save_douyin_video, save_tiktok_video
     row = owned(db, Post, identifier, user)
     monitor = db.get(Monitor, row.monitor_id)
     if monitor.platform == 'douyin' and row.kind == 'video':
-        from .media import save_douyin_video
         video = next((asset for asset in row.assets if asset.get('kind') == 'video'), {})
         already = await save_douyin_video(video.get('url'), row.platform_id, Path.home() / 'Downloads')
         return {'ok': True, 'already': already}
     if monitor.platform != 'tiktok' or row.kind == 'images':
         raise HTTPException(400, '本地下载目前仅支持 TikTok 和抖音视频')
     # The URL is rebuilt server-side from stored data, never taken from the client.
-    url = post_url(row, monitor)
-    script = config.ROOT / 'scripts' / 'tiktok_download.py'
-    env = {**os.environ, 'PYTHONIOENCODING': 'utf-8'}
-
-    def run():
-        return subprocess.run([sys.executable, str(script), url], capture_output=True, timeout=180, env=env)
-
-    try:
-        result = await asyncio.to_thread(run)
-    except subprocess.TimeoutExpired:
-        raise HTTPException(504, '下载超时，请稍后重试') from None
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout).decode('utf-8', 'replace').strip()
-        raise HTTPException(502, detail[-500:] or '本地下载失败')
-    output = (result.stdout + result.stderr).decode('utf-8', 'replace')
-    return {'ok': True, 'already': 'has already been downloaded' in output}
+    return {'ok': True, 'already': await save_tiktok_video(post_url(row, monitor))}
 
 
 @app.get('/api/runs')
