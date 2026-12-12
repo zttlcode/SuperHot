@@ -92,6 +92,12 @@ class Post(Base):
     read: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
+class ExpiredUndatedPost(Base):
+    __tablename__ = 'expired_undated_posts'
+    monitor_id: Mapped[str] = mapped_column(ForeignKey('monitors.id', ondelete='CASCADE'), primary_key=True)
+    platform_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+
+
 class Run(Base):
     __tablename__ = 'runs'
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=uid)

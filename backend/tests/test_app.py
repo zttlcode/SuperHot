@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from app.db import Session
 from app.main import app
-from app.models import Monitor, Post, Resolution, Run, User
+from app.models import ExpiredUndatedPost, Monitor, Post, Resolution, Run, User
 from app.provider import ProviderError, author_from, post_from, validate_link
 from app.security import cipher
 from app import worker
@@ -92,6 +92,41 @@ def test_post_ranges_filter_by_publish_time_and_combine_with_unread(client, moni
 
 def row_owner(db, identifier):
     return db.get(Monitor, identifier).owner_id
+
+
+@pytest.mark.asyncio
+async def test_cleanup_preserves_recent_posts_and_does_not_rediscover_expired_posts(client, monitor, provider, monkeypatch):
+    row, owner = monitor
+    now = time.time()
+    cutoff = now - worker.POST_RETENTION_SECONDS
+    monkeypatch.setattr(worker.time, 'time', lambda: now)
+    stale = item('stale', cutoff - 1)
+    undated = item('undated', 0)
+    with Session() as db:
+        db.get(Monitor, row['id']).baseline_at = cutoff - 100
+        db.get(User, owner['id']).notify_emails = ['owner@example.com']
+        for data, found_at in (
+            (stale, now),
+            (item('boundary', cutoff), now),
+            (undated, cutoff - 1),
+            (item('recent-undated', 0), cutoff),
+        ):
+            db.add(Post(owner_id=owner['id'], monitor_id=row['id'], **data, found_at=found_at))
+        db.commit()
+
+    assert worker.prune_expired_posts() == 2
+    assert worker.prune_expired_posts() == 0
+    delivered = []
+    monkeypatch.setattr(worker, 'send_update_email',
+                        lambda recipients, monitor, posts: delivered.extend(post['platform_id'] for post in posts))
+    provider.pages = {'0': ([stale, undated, item('recent', now)], '0', False)}
+    await worker.process(row['id'], worker.claim(row['id']))
+
+    with Session() as db:
+        assert set(db.scalars(select(Post.platform_id))) == {'boundary', 'recent-undated', 'recent'}
+        assert list(db.scalars(select(ExpiredUndatedPost.platform_id))) == ['undated']
+        assert db.scalar(select(Run)).new_count == 1
+    assert delivered == ['recent']
 
 
 def test_expired_resolution_and_duplicate_monitor(client, monitor, provider):

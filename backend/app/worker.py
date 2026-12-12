@@ -4,11 +4,12 @@ import asyncio
 import logging
 import time
 import uuid
+from datetime import datetime, timezone
 from importlib.metadata import version
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, delete, insert, or_, select, update
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from .db import Session
-from .models import Monitor, Post, Run, User, WorkerStatus
+from .models import ExpiredUndatedPost, Monitor, Post, Run, User, WorkerStatus
 from .providers.base import ProviderError
 from .providers.registry import provider_for
 from .security import cipher
@@ -18,6 +19,29 @@ log = logging.getLogger('superhot.worker')
 active = set()
 owner_locks = {}
 CAPACITY = 4
+POST_RETENTION_SECONDS = 7 * 86400
+
+
+def prune_expired_posts():
+    cutoff = time.time() - POST_RETENTION_SECONDS
+    expired_undated = and_(Post.published_at <= 0, Post.found_at < cutoff)
+    seen = select(ExpiredUndatedPost.platform_id).where(
+        ExpiredUndatedPost.monitor_id == Post.monitor_id,
+        ExpiredUndatedPost.platform_id == Post.platform_id,
+    ).exists()
+    with Session() as db:
+        # Only undated posts need an identifier after expiry: the feed cannot
+        # distinguish a repeated undated item from a newly published item.
+        db.execute(insert(ExpiredUndatedPost).from_select(
+            ['monitor_id', 'platform_id'],
+            select(Post.monitor_id, Post.platform_id).where(expired_undated, ~seen),
+        ))
+        result = db.execute(delete(Post).where(or_(
+            and_(Post.published_at > 0, Post.published_at < cutoff),
+            expired_undated,
+        )))
+        db.commit()
+        return result.rowcount
 
 
 def claim(identifier):
@@ -30,6 +54,7 @@ def claim(identifier):
 
 async def process(identifier, token):
     start, pages, new_count = time.time(), 0, 0
+    cutoff = start - POST_RETENTION_SECONDS
     with Session() as db:
         monitor = db.get(Monitor, identifier)
         if not monitor or monitor.lease_token != token:
@@ -70,6 +95,8 @@ async def process(identifier, token):
                     batch.extend(items)
                     if baseline is None or not more:
                         break
+                    if len(items) >= 3 and all(0 < item['published_at'] < cutoff for item in items):
+                        break
                     if not next_value or next_value == cursor:
                         raise ProviderError('接口返回了无效分页游标，已停止本轮检查')
                     # A known item alone cannot prove coverage because posts may be pinned.
@@ -83,10 +110,16 @@ async def process(identifier, token):
                 monitor = db.get(Monitor, identifier)
                 if not monitor or monitor.lease_token != token:
                     return
+                now = time.time()
+                cutoff = now - POST_RETENTION_SECONDS
                 existing = set(db.scalars(select(Post.platform_id).where(Post.monitor_id == identifier)))
+                existing.update(db.scalars(select(ExpiredUndatedPost.platform_id).where(
+                    ExpiredUndatedPost.monitor_id == identifier,
+                    ExpiredUndatedPost.platform_id.in_([item['platform_id'] for item in batch]),
+                )))
                 new_items = []
                 for item in batch:
-                    if item['platform_id'] in existing:
+                    if item['platform_id'] in existing or 0 < item['published_at'] < cutoff:
                         continue
                     existing.add(item['platform_id'])
                     is_new = baseline is not None and (item['published_at'] == 0 or item['published_at'] > baseline)
@@ -94,7 +127,6 @@ async def process(identifier, token):
                     if is_new:
                         new_items.append(item)
                     db.add(Post(owner_id=owner_id, monitor_id=identifier, **item, is_new=is_new, read=not is_new))
-                now = time.time()
                 monitor.baseline_at = baseline or start
                 monitor.last_success_at = now
                 monitor.failure_count = 0
@@ -168,6 +200,8 @@ async def main():
         db.commit()
     scheduler = AsyncIOScheduler(timezone='UTC')
     scheduler.add_job(scan, 'interval', seconds=10, id='due-monitors', max_instances=1, coalesce=True)
+    scheduler.add_job(prune_expired_posts, 'interval', hours=1, id='prune-expired-posts',
+                      next_run_time=datetime.now(timezone.utc), max_instances=1, coalesce=True)
     scheduler.start()
     await scan()
     try:
